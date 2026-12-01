@@ -56,11 +56,24 @@ private:
     std::vector<int> diffbins_;
     int nbits_;
 
+    std::string rfimask_file_;
+    std::vector<std::vector<bool>> is_flagged_;
+    std::vector<float> flagged_chan_vals_;
+    double rfimask_dtint_ = 0.0;
+    int rfimask_numint_ = 0;
+    bool use_rfi_mask_ = false;
+    void readRFIMask();
+    void applyRFIMask(unsigned char* dataPtr, size_t globalFileIdx,
+                      size_t nsampsPerFile, int nchans, double dt) const;
+
 public:
     const int nbits() const { return nbits_; }
     const std::vector<int>& getInsertPositions() const { return insertPositions_; }
     const std::vector<int>& getInForOut() const { return inForOut_; }
     const std::vector<int>& getDiffbins() const { return diffbins_; }
+    const std::vector<std::vector<bool>>& getRFIMaskFlags() const { return is_flagged_; }
+    const std::vector<float>& getRFIMaskPadVals() const { return flagged_chan_vals_; }
+    bool useRFIMask() const { return use_rfi_mask_; }
     const int getMPIRank() const {return world_rank_;}
     const int getMPISize() const {return world_size_;}
     const dataFile* getFirstFile() const {return firstFile_.get();}
@@ -70,7 +83,7 @@ public:
     * of all the fits filenames that are logically a part of this distributed
     * storage
     */
-    dataLoader(std::vector<std::string>& listFits, int world_rank, int world_size, int downsamp, int nbits);
+    dataLoader(std::vector<std::string>& listFits, int world_rank, int world_size, int downsamp, int nbits, std::string rfimask_file = {});
 
     void barycenter();
 

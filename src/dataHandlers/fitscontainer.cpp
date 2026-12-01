@@ -11,6 +11,8 @@
 #include <chrono>
 //#include "barycenter_presto_utils.h"
 #include "barycenter.hpp"
+#include "rfimask_presto.h"
+#include <cmath>
 #include <ranges>
 #include <algorithm>
 #include <iomanip>
@@ -54,7 +56,7 @@ inline void MPI_Put_split_Float(
     }
 }
 
-dataLoader::dataLoader(std::vector<std::string>& listFitsNames, int world_rank, int world_size, int downsamp, int nbits)
+dataLoader::dataLoader(std::vector<std::string>& listFitsNames, int world_rank, int world_size, int downsamp, int nbits, std::string rfimask_file)
         :world_rank_(world_rank), world_size_(world_size), downsamp_(downsamp), nbits_(nbits) { 
     // Check if configuration is allowed
     if (listFitsNames.size() % world_size_ != 0) {
@@ -128,6 +130,11 @@ dataLoader::dataLoader(std::vector<std::string>& listFitsNames, int world_rank, 
 
     start_chan_ = world_rank_ * channelChunkSize_;
     end_chan_ = start_chan_ + channelChunkSize_ ; */
+    if (!rfimask_file.empty()) {
+        rfimask_file_ = rfimask_file;
+        use_rfi_mask_ = true;
+        readRFIMask();
+    }
 
 }
 
@@ -186,6 +193,11 @@ void dataLoader::ldSeq(size_t chunksize, int poln) {
     
         auto* dataPtr = reinterpret_cast<unsigned char*>(assembledDataBuffer_.get()) + offset;
         f->reduceData(dataPtr, nbits_, poln, downsamp_);
+
+        if (use_rfi_mask_) {
+            size_t globalFileIdx = static_cast<size_t>(world_rank_) * numLocFits_ + i;
+            applyRFIMask(dataPtr, globalFileIdx, f->dimTime(downsamp_), nchans_, f->sampletime(downsamp_));
+        }
     }
 }
 
@@ -317,6 +329,11 @@ void dataLoader::assembleAllTimes() {
         auto& f = listFiles_[i];
         f->extractDataDirect(aligned_buf.get(), HALF_MAX_CHUNKSIZE);
         f->reduceData((unsigned char*)data_buf.get(), nbits_, 0, downsamp_);
+        if (use_rfi_mask_) {
+            applyRFIMask(reinterpret_cast<unsigned char*>(data_buf.get()),
+                         static_cast<size_t>(globalFitsIndex),
+                         f->dimTime(downsamp_), f->nchan(), f->sampletime(downsamp_));
+        }
 
         // Collecting data for a target rank. This does a partitioning 
         // of channels. All the time points in a fits file are dealt with here
@@ -425,6 +442,107 @@ void dataLoader::packChannelChunk(matrixView<float> data, matrixView<float> cont
     for (size_t j = 0 ; j < data.rows() ; ++j) {
         for (int chan = start_chan ; chan < end_chan ; ++chan) {
             contiguousDataView(j, chan - start_chan) = data(j, chan);
+        }
+    }
+}
+
+void dataLoader::readRFIMask() {
+    // Read the PRESTO rfifind .mask file and compute per-channel replacement
+    // values from the companion .stats file (mid-80% trimmed mean, computed
+    // in parallel over channels with OpenMP in determine_padvals()).
+    mask obsmask;
+    read_mask(rfimask_file_.c_str(), &obsmask);
+
+    if (world_rank_ == 0) {
+        std::cout << "Read RFI mask information from '" << rfimask_file_
+                  << "' (numchan=" << obsmask.numchan
+                  << ", numint=" << obsmask.numint
+                  << ", dtint=" << obsmask.dtint << " s)" << std::endl;
+    }
+
+    if ((obsmask.numchan != firstFile_->nchan()) ||
+        (std::fabs(obsmask.mjd - firstFile_->epoch()) > 1e-9)) {
+        std::cerr << "Error: RFI maskfile '" << rfimask_file_
+                  << "' has different number of channels (" << obsmask.numchan
+                  << " vs " << firstFile_->nchan()
+                  << ") or start MJD (" << std::setprecision(15) << obsmask.mjd
+                  << " vs " << firstFile_->epoch() << ") than raw data! Aborting."
+                  << std::endl;
+        free_mask(obsmask);
+        exit(-1);
+    }
+
+    rfimask_dtint_ = obsmask.dtint;
+    rfimask_numint_ = obsmask.numint;
+
+    // Populate per-channel replacement values from the .stats file
+    flagged_chan_vals_.assign(obsmask.numchan, 0.0f);
+    determine_padvals(rfimask_file_.c_str(), &obsmask, flagged_chan_vals_.data());
+
+    // Build the [interval][channel] boolean flag map combining:
+    //   1. per-interval bad channels (obsmask.chans[ii])
+    //   2. globally zapped channels  (obsmask.zap_chans)
+    //   3. fully zapped intervals    (obsmask.zap_ints)
+    is_flagged_.assign(obsmask.numint, std::vector<bool>(obsmask.numchan, false));
+
+    for (int ii = 0; ii < obsmask.numint; ++ii) {
+        for (int jj = 0; jj < obsmask.num_chans_per_int[ii]; ++jj) {
+            int ch = obsmask.chans[ii][jj];
+            if (ch >= 0 && ch < obsmask.numchan) {
+                is_flagged_[ii][ch] = true;
+            }
+        }
+    }
+
+    for (int jj = 0; jj < obsmask.num_zap_chans; ++jj) {
+        int ch = obsmask.zap_chans[jj];
+        if (ch >= 0 && ch < obsmask.numchan) {
+            for (int ii = 0; ii < obsmask.numint; ++ii) {
+                is_flagged_[ii][ch] = true;
+            }
+        }
+    }
+
+    for (int jj = 0; jj < obsmask.num_zap_ints; ++jj) {
+        int iv = obsmask.zap_ints[jj];
+        if (iv >= 0 && iv < obsmask.numint) {
+            std::fill(is_flagged_[iv].begin(), is_flagged_[iv].end(), true);
+        }
+    }
+
+    free_mask(obsmask);
+}
+
+void dataLoader::applyRFIMask(unsigned char* dataPtr, size_t globalFileIdx,
+                              size_t nsampsPerFile, int nchans, double dt) const {
+    if (!use_rfi_mask_ || rfimask_numint_ <= 0 || rfimask_dtint_ <= 0.0) {
+        return;
+    }
+
+    #pragma omp parallel for schedule(static)
+    for (size_t t = 0; t < nsampsPerFile; ++t) {
+        size_t globalSample = globalFileIdx * nsampsPerFile + t;
+        int interval = static_cast<int>((static_cast<double>(globalSample) * dt) / rfimask_dtint_);
+        if (interval >= rfimask_numint_) {
+            interval = rfimask_numint_ - 1;
+        }
+        const auto& rowFlag = is_flagged_[interval];
+
+        if (nbits_ == 32) {
+            float* row = reinterpret_cast<float*>(dataPtr) + t * static_cast<size_t>(nchans);
+            for (int c = 0; c < nchans; ++c) {
+                if (rowFlag[c]) {
+                    row[c] = flagged_chan_vals_[c];
+                }
+            }
+        } else if (nbits_ == 8) {
+            unsigned char* row = dataPtr + t * static_cast<size_t>(nchans);
+            for (int c = 0; c < nchans; ++c) {
+                if (rowFlag[c]) {
+                    long val = std::lround(flagged_chan_vals_[c]);
+                    row[c] = static_cast<unsigned char>(std::clamp(val, 0L, 255L));
+                }
+            }
         }
     }
 }

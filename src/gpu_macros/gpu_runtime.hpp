@@ -13,7 +13,7 @@
 #ifdef USE_CUDA
     #include <cuda_runtime.h>
     #include <device_launch_parameters.h>
-    #include <texture_fetch_functions.h>
+    //#include <texture_fetch_functions.h>
     #define gpuError_t cudaError_t
     #define gpuSuccess cudaSuccess
     #define gpuGetErrorString cudaGetErrorString

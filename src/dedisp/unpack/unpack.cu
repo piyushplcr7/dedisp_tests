@@ -2,12 +2,12 @@
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/functional.h>
 #include <thrust/device_ptr.h>
+#include <thrust/transform.h>
 
 #include "common/dedisp_types.h"
 
 template<typename WordType>
-struct unpack_functor
-    : public thrust::unary_function<unsigned int,WordType> {
+struct unpack_functor {
     const WordType* in;
     int             nsamps;
     int             in_nbits;
